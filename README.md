@@ -15,9 +15,10 @@ The architecture follows the CR-CED idea (Cascaded Redundant Convolutional Encod
 - Works at 16 kHz, 256-sample Hamming window, 75 percent overlap (hop of 64)
 - Input to the network: 129 frequency bins x 8 consecutive time frames
 - Output of the network: 129 frequency bins for the current frame
-- Controllable SNR mixing, so you can test at 0 dB, -5 dB, and so on
+- Randomized SNR mixing during dataset creation, and controllable SNR at test time
+- Noise splits are made at UrbanSound8K fold level, so no slice from one recording lands on both sides
 - Training script is Kaggle-ready, including TPU setup and checkpoint upload
-- Built in evaluation: SNR, SDR, optional PESQ and STOI, plus waveform and spectrogram comparison plots
+- Built in evaluation: SNR, SDR, SI-SDR, optional PESQ and STOI, plus waveform and spectrogram comparison plots
 - Pretrained checkpoints included in `models/`
 
 ---
@@ -35,7 +36,7 @@ crced-audio-denoiser/
 │   ├── dataset.py               # mixing, silence removal, STFT, TFRecord writing
 │   ├── feature_extractor.py     # STFT / inverse STFT wrapper around librosa
 │   ├── mozilla_common_voice.py  # clean speech file lists
-│   └── urban_sound_8K.py        # noise file lists (folds 1-9 train, fold 10 test)
+│   └── urban_sound_8K.py        # noise file lists (folds 1-8 train, fold 9 val, fold 10 test)
 └── models/                      # saved Keras checkpoints (.h5)
 ```
 
@@ -44,10 +45,12 @@ crced-audio-denoiser/
 ## How it works
 
 **1. Mix and slice**
-Clean speech is loaded at 16 kHz, silent frames are trimmed, and a random 0.8 second crop is taken. A random UrbanSound8K clip is trimmed the same way and added on top at a chosen SNR.
+Clean speech is loaded at 16 kHz, silent frames are trimmed, and a random 0.8 second crop is taken. A random UrbanSound8K clip is trimmed the same way and added on top at an SNR drawn uniformly from `snr_range` (default -5 to 15 dB), so the model sees a spread of noise levels rather than only 0 dB. Clips with no signal at all are skipped rather than written out as zeros.
 
 **2. Turn audio into features**
 Both the clean and noisy crops go through an STFT with a 256-sample window and a hop of 64. That gives 129 frequency bins per frame. Only the magnitude is used for learning. The clean magnitude is phase-aware scaled, meaning it is multiplied by `cos(clean_phase - noisy_phase)`, so the target stays consistent with the noisy phase that will be used at reconstruction time.
+
+The magnitude is then standardized **per time frame**: one mean and one standard deviation per frame, taken across the 129 frequency bins. `utils.normalize_stft_magnitude` is the single definition of this, used by both the dataset builder and the inference notebook, and the clean target is transformed with the noisy clip's statistics. Inference must undo it with the same per-frame statistics, which is what `revert_features_to_audio(..., cleanMean=mean, cleanStd=std)` does.
 
 **3. Build 8-frame context windows**
 Each training example is 8 consecutive noisy frames (shape `129 x 8 x 1`) and the single matching clean frame (shape `129 x 1 x 1`). The noisy phase (shape `129`) is stored too, since inference needs it.
@@ -84,10 +87,17 @@ All convolutions use `use_bias=False` because BatchNorm follows them.
 **Requirements**
 
 ```bash
-pip install tensorflow librosa numpy pandas scikit-learn scipy matplotlib ipython sounddevice
-# optional, only needed for perceptual metrics
-pip install pesq pystoi
+pip install -r requirements.txt
 ```
+
+Optional extras, not needed to build the dataset or train:
+
+```bash
+pip install sounddevice     # only for utils.play(), needs PortAudio
+pip install pesq pystoi     # only for the perceptual metrics
+```
+
+The pipeline runs on NumPy 2 and is verified against TensorFlow 2.21, librosa 0.11, scikit-learn 1.9.
 
 **Expected data layout**
 
@@ -133,9 +143,17 @@ Useful knobs inside `create_dataset.py`:
 | `overlap` | 64 | hop length, 25 percent of the window |
 | `fs` | 16000 | sample rate everything is resampled to |
 | `audio_max_duration` | 0.8 | crop length in seconds |
+| `snr_range` | `(-5.0, 15.0)` | mixing SNR in dB, drawn uniformly per example |
+| `remove_silent_frames` | `True` | trim pauses out of the training clips |
 | `subset_size` | 500 | clean files per TFRecord shard |
+| `num_test_files` | 20 | how many test clips to turn into single-file shards |
 
-Each 0.8 second crop produces about 66 training examples, so a shard of 500 files holds roughly 33,000 examples.
+Each 0.8 second crop produces one example per STFT frame (201 at the default settings), so a shard of 500 files holds roughly 100,000 examples.
+
+Two of these are worth understanding before a retrain:
+
+- `snr_range` used to be fixed at 0 dB, which left the model untrained for every other noise level it was later evaluated at. The checkpoints in `models/` predate this change and were trained at 0 dB only.
+- `remove_silent_frames` trims pauses from the training clips but nothing trims them at inference, so the model has never seen a silent frame while real recordings are full of them. That is a plausible source of artifacts during pauses. Set it to `False` and retrain to test that.
 
 **Step 2: check the records (optional)**
 
@@ -143,7 +161,7 @@ Each 0.8 second crop produces about 66 training examples, so a shard of 500 file
 python test_tf_record.py
 ```
 
-Decodes one batch, prints the value ranges, rebuilds audio from the stored target and phase, and plays it. If it sounds like clean speech, the pipeline is fine.
+Decodes one batch from the first `records/test_*.tfrecords` shard, prints the value ranges, rebuilds audio from the stored target and phase, and plays it. If it sounds like clean speech, the pipeline is fine. Playback is optional: without `sounddevice` installed it reports that and still verifies the decode.
 
 **Step 3: train**
 
@@ -166,9 +184,17 @@ Open `model_test_final.ipynb`. It loads a checkpoint, picks a clean clip and a n
 
 ```python
 noisyAudio = add_noise_to_clean_audio(cleanAudio, noiseAudio, SNRdb=-5)
+
+# same normalization the training data was built with; mean and std are per time frame
+noise_stft_features, mean, std = normalize_stft_magnitude(noise_stft_features)
+
 predictors = prepare_input_features(noise_stft_features, numSegments=8, numFeatures=129)
-denoised   = revert_features_to_audio(model.predict(predictors), noisyPhase, mean, std)
+denoised   = revert_features_to_audio(model.predict(predictors), noisyPhase,
+                                      window_length=windowLength, overlap=overlap,
+                                      cleanMean=mean, cleanStd=std)
 ```
+
+Note the signature: `revert_features_to_audio(features, phase, window_length, overlap, cleanMean=None, cleanStd=None)`. Passing the statistics positionally puts them in `window_length` and `overlap` instead, which reconstructs with the wrong hop and skips de-normalization.
 
 ---
 
@@ -193,8 +219,10 @@ Load them with `model.load_weights(path)` after calling `build_model(l2_strength
 `utils.py` provides:
 
 - `calculate_snr` and `calculate_sdr`, computed directly in NumPy
+- `calculate_si_sdr`, the scale-invariant version. Prefer it for model output: the denoised signal comes back with an arbitrary gain after de-normalization, which plain SDR punishes even when the shape is right
 - `calculate_pesq` and `calculate_stoi`, which need the optional `pesq` and `pystoi` packages
 - `calculate_all_metrics`, which runs everything and prints a summary
+- `align_signals`, used by all of the above, because `istft` can return a slightly different length than the input
 - `plot_audio_comparison` for clean, noisy, and denoised waveforms
 - `plot_stft_comparison` for the three spectrograms
 - `plot_detailed_stft_analysis` for difference spectrograms plus an SNR-by-frequency curve

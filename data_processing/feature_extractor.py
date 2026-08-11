@@ -20,7 +20,8 @@ class FeatureExtractor:
                              window=self.window, center=True)
 
     def get_mel_spectrogram(self):
-        return librosa.feature.melspectrogram(self.audio, sr=self.sample_rate, power=2.0, pad_mode='reflect',
+        # librosa 0.10+ requires the audio to be passed as the keyword argument y=
+        return librosa.feature.melspectrogram(y=self.audio, sr=self.sample_rate, power=2.0, pad_mode='reflect',
                                               n_fft=self.ffT_length, hop_length=self.overlap, center=True)
 
     def get_audio_from_mel_spectrogram(self, M):

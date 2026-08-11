@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+.venv/
+env/
+*.egg-info/
+
+# Generated data and artifacts
+records/
+dataset_here/
+logs/
+checkpoints/
+
+# Notebook / editor cruft
+.ipynb_checkpoints/
+.DS_Store
+.vscode/
+.idea/

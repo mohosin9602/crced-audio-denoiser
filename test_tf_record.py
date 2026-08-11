@@ -1,9 +1,19 @@
+import sys
+from pathlib import Path
+
 import tensorflow as tf
 import numpy as np
-from utils import play
-from data_processing.feature_extractor import FeatureExtractor
+from utils import play, revert_features_to_audio
 
-train_tfrecords_filenames = './data_processing/test_0.tfrecords'
+# create_tf_record writes into ./records, not ./data_processing
+record_dir = Path(__file__).resolve().parent / 'records'
+test_tfrecords_filenames = sorted(record_dir.glob('test_*.tfrecords'))
+
+if not test_tfrecords_filenames:
+    sys.exit(f"No test_*.tfrecords found in {record_dir}. Run create_dataset.py first.")
+
+print("Reading:", test_tfrecords_filenames[0])
+
 
 def tf_record_parser(record):
     keys_to_features = {
@@ -26,38 +36,19 @@ def tf_record_parser(record):
 
     return noise_stft_mag_features, clean_stft_magnitude, noise_stft_phase
 
-train_dataset = tf.data.TFRecordDataset([train_tfrecords_filenames])
+
+train_dataset = tf.data.TFRecordDataset([str(test_tfrecords_filenames[0])])
 train_dataset = train_dataset.map(tf_record_parser)
 train_dataset = train_dataset.repeat(1)
 train_dataset = train_dataset.batch(1000)
 train_dataset = train_dataset.prefetch(buffer_size=tf.data.experimental.AUTOTUNE)
 
-window_length=256
-overlap=64
+window_length = 256
+overlap = 64
 sr = 16000
-
-feature_extractor = FeatureExtractor(None, windowLength=window_length, overlap=overlap, sample_rate=sr)
-
-
-def revert_features_to_audio(features, phase, cleanMean=None, cleanStd=None):
-    # scale the outpus back to the original range
-    if cleanMean and cleanStd:
-        features = cleanStd * features + cleanMean
-
-    phase = np.transpose(phase, (1, 0))
-    features = np.squeeze(features)
-
-    # features = librosa.db_to_amplitude(features)
-    # features = librosa.db_to_power(features)
-    features = features * np.exp(1j * phase)  # that fixes the abs() ope previously done
-
-    features = np.transpose(features, (1, 0))
-    return feature_extractor.get_audio_from_stft_spectrogram(features)
 
 for pred, target, phase in train_dataset:
 
-    # pred = np.transpose(pred, (1, 0))
-    # target = np.transpose(target, (1, 0))
     print("Min:", np.min(pred), "Max:", np.max(pred))
     print("Min:", np.min(target), "Max:", np.max(target))
     print("Min:", np.min(phase), "Max:", np.max(phase))
@@ -66,11 +57,16 @@ for pred, target, phase in train_dataset:
     print("Pred:", pred.shape)
     print("Phase:", phase.shape)
     print("target:", target.shape)
-    audio = revert_features_to_audio(target.numpy(), phase)
+    # the records store already-normalized magnitudes, so no de-normalization here
+    audio = revert_features_to_audio(target.numpy(), phase, window_length=window_length, overlap=overlap)
     break
 
 print("Audio length:", len(audio))
-play(audio, sample_rate=16000)
+
+try:
+    play(audio, sample_rate=sr)
+except Exception as error:  # sounddevice needs PortAudio, which headless machines lack
+    print(f"Could not play the audio ({error}). The decode itself succeeded.")
 
 # Min: -0.5883574 Max: 10.728247
 # Min: -4.8901606 Max: 7.3664904

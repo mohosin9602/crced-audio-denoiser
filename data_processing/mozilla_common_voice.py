@@ -6,9 +6,10 @@ np.random.seed(42)
 
 class MozillaCommonVoiceDataset:
 
-    def __init__(self, basepath, *, val_dataset_size):
+    def __init__(self, basepath):
+        # The train/validation/test split comes from Common Voice's own csv files, so
+        # there is no validation size to configure here.
         self.basepath = basepath
-        # self.val_dataset_size = val_dataset_size # not using it anymore
 
     def _get_common_voice_filenames(self, dataframe_name):
         mozilla_metadata = pd.read_csv(os.path.join(self.basepath, dataframe_name)) # , sep='\t' # for .tsv files, not csv
@@ -25,9 +26,6 @@ class MozillaCommonVoiceDataset:
         clean_val_files = self._get_common_voice_filenames(dataframe_name='validation.csv') ###
         # clean_val_files = [os.path.join(self.basepath, 'clips', 'validation', filename) for filename in clean_val_files] ###
         clean_val_files = [os.path.join(self.basepath, 'clips', filename) for filename in clean_val_files] ###
-
-        # clean_files = clean_files[:-self.val_dataset_size] 
-        # clean_val_files = clean_files[-self.val_dataset_size:] 
 
         print("MozillaCommonVoiceDataset.py-> get_train_val_filenames -> # of Training clean files:", len(clean_files))
         print("MozillaCommonVoiceDataset.py-> get_train_val_filenames -> # of  Validation clean files:", len(clean_val_files))

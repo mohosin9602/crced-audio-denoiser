@@ -1,52 +1,88 @@
 import numpy as np
 import pickle
 import librosa
-import sounddevice as sd
 import tensorflow as tf
 import matplotlib.pyplot as plt
+from scipy.signal.windows import hamming
 from data_processing.feature_extractor import FeatureExtractor
 
 
 def inverse_stft_transform(stft_features, window_length, overlap):
-    return librosa.istft(stft_features, win_length=window_length, hop_length=overlap)
+    # The analysis window in FeatureExtractor is a periodic Hamming window, so the
+    # synthesis window has to match it. librosa.istft defaults to 'hann', which would
+    # silently reconstruct with the wrong window.
+    return librosa.istft(stft_features, win_length=window_length, hop_length=overlap,
+                         window=hamming(window_length, sym=False), center=True)
 
 
 def revert_features_to_audio(features, phase, window_length, overlap, cleanMean=None, cleanStd=None):
-    # scale the outpus back to the original range
-    if cleanMean and cleanStd:
+    features = np.squeeze(features)  # (numFrames, numFeatures)
+
+    # scale the outputs back to the original range
+    if cleanMean is not None and cleanStd is not None:
+        # `0.0` is a legitimate mean, so this must be an explicit None check.
+        cleanMean = np.asarray(cleanMean)
+        cleanStd = np.asarray(cleanStd)
+        # normalize_stft_magnitude returns one statistic per time frame, so add a
+        # trailing axis to broadcast across the frequency bins of (numFrames, numFeatures).
+        if cleanMean.ndim == 1:
+            cleanMean = cleanMean[:, np.newaxis]
+        if cleanStd.ndim == 1:
+            cleanStd = cleanStd[:, np.newaxis]
         features = cleanStd * features + cleanMean
 
     phase = np.transpose(phase, (1, 0))
-    features = np.squeeze(features)
     features = features * np.exp(1j * phase)  # that fixes the abs() ope previously done
 
     features = np.transpose(features, (1, 0))
     return inverse_stft_transform(features, window_length=window_length, overlap=overlap)
 
 
+def normalize_stft_magnitude(stft_magnitude):
+    """Standardize a (numFeatures, numFrames) magnitude spectrogram frame by frame.
+
+    This is the single definition of the normalization used by the whole project. It
+    reproduces what `sklearn.preprocessing.StandardScaler` does to an array of shape
+    (numFeatures, numFrames): columns are treated as features, so one mean and one std
+    are computed per time frame, across the frequency bins.
+
+    Returns (normalized_magnitude, mean, std), where mean and std have shape
+    (numFrames,) and can be fed straight back into `revert_features_to_audio` or reused
+    on a second spectrogram via `apply_stft_normalization`.
+    """
+    mean = np.mean(stft_magnitude, axis=0)
+    std = np.std(stft_magnitude, axis=0)  # population std, matching StandardScaler
+    # StandardScaler maps a zero scale to 1.0 rather than dividing by zero.
+    std = np.where(std < 10 * np.finfo(np.asarray(std).dtype).eps, 1.0, std)
+    return (stft_magnitude - mean) / std, mean, std
+
+
+def apply_stft_normalization(stft_magnitude, mean, std):
+    """Apply statistics returned by `normalize_stft_magnitude` to another spectrogram."""
+    return (stft_magnitude - mean) / std
+
+
 def play(audio, sample_rate):
     # ipd.display(ipd.Audio(data=audio, rate=sample_rate))  # load a local WAV file
+    # Imported lazily: sounddevice needs PortAudio, which is not present on headless
+    # machines (Kaggle, CI). Dataset creation must not depend on it.
+    import sounddevice as sd
     sd.play(audio, sample_rate, blocking=True)
 
 
-# def add_noise_to_clean_audio(clean_audio, noise_signal): # same function as in dataset.py -_-
-#     if len(clean_audio) >= len(noise_signal):
-#         # print("The noisy signal is smaller than the clean audio input. Duplicating the noise.")
-#         while len(clean_audio) >= len(noise_signal):
-#             noise_signal = np.append(noise_signal, noise_signal)
-
-#     ## Extract a noise segment from a random location in the noise file
-#     ind = np.random.randint(0, noise_signal.size - clean_audio.size)
-
-#     noiseSegment = noise_signal[ind: ind + clean_audio.size]
-
-#     speech_power = np.sum(clean_audio ** 2)
-#     noise_power = np.sum(noiseSegment ** 2)
-#     noisyAudio = clean_audio + np.sqrt(speech_power / noise_power) * noiseSegment
-#     return noisyAudio
-
-
 def add_noise_to_clean_audio(clean_audio, noise_signal, SNRdb=0): # 0 means signal and noise power are equal
+    """Mix noise into clean speech at the requested SNR.
+
+    This is the only mixing implementation in the project; data_processing/dataset.py
+    calls it too, so the training and inference paths cannot drift apart.
+    """
+    # Guard clauses: an empty clip would make the duplication loop below run forever
+    # (doubling an empty array leaves it empty) or divide by a zero power.
+    if len(clean_audio) == 0:
+        raise ValueError("clean_audio is empty, nothing to mix noise into.")
+    if len(noise_signal) == 0:
+        raise ValueError("noise_signal is empty, cannot build a noise segment.")
+
     if len(clean_audio) >= len(noise_signal):
         # print("The noisy signal is smaller than the clean audio input. Duplicating the noise.")
         while len(clean_audio) >= len(noise_signal):
@@ -59,9 +95,11 @@ def add_noise_to_clean_audio(clean_audio, noise_signal, SNRdb=0): # 0 means sign
 
     speech_power = np.sum(clean_audio ** 2)
     noise_power = np.sum(noiseSegment ** 2)
-    # noisyAudio = clean_audio + np.sqrt(speech_power / noise_power) * noiseSegment 
+    if noise_power == 0:
+        raise ValueError("The sampled noise segment is all zeros, cannot scale it to a target SNR.")
+    # noisyAudio = clean_audio + np.sqrt(speech_power / noise_power) * noiseSegment
     calculated_noise_power = speech_power/(10**(SNRdb/10)) # CONTROL THE SNR FROM HERE
-    noisyAudio = clean_audio + np.sqrt(calculated_noise_power / noise_power) * noiseSegment 
+    noisyAudio = clean_audio + np.sqrt(calculated_noise_power / noise_power) * noiseSegment
     return noisyAudio
 
 
@@ -84,19 +122,6 @@ def prepare_input_features(stft_features, numSegments, numFeatures): # 129*66, 8
     return stftSegments
 
 
-def get_input_features(predictorsList): # ITS SURELY NEVER CALLED, since it does not provide numSegments and numFeatures for prepare_input_features
-    predictors = []
-    for noisy_stft_mag_features in predictorsList:
-        # For CNN, the input feature consisted of 8 consecutive noisy
-        # STFT magnitude vectors of size: 129 × 8,
-        # TODO: duration: 100ms
-        inputFeatures = prepare_input_features(noisy_stft_mag_features)
-        # print("inputFeatures.shape", inputFeatures.shape)
-        predictors.append(inputFeatures)
-
-    return predictors
-
-
 def _bytes_feature(value):
     """Returns a bytes_list from a string / byte."""
     if isinstance(value, type(tf.constant(0))):
@@ -115,9 +140,10 @@ def _int64_feature(value):
 
 
 def get_tf_feature(noise_stft_mag_features, clean_stft_magnitude, noise_stft_phase):
-    noise_stft_mag_features = noise_stft_mag_features.astype(np.float32).tostring() # (66,129,8,1) -> bytestring
-    clean_stft_magnitude = clean_stft_magnitude.astype(np.float32).tostring() # (66,129,1,1) -> bytestring
-    noise_stft_phase = noise_stft_phase.astype(np.float32).tostring() # (66,129) -> bytestring
+    # .tobytes(), not .tostring(): the latter was removed in NumPy 2.0.
+    noise_stft_mag_features = noise_stft_mag_features.astype(np.float32).tobytes() # (66,129,8,1) -> bytestring
+    clean_stft_magnitude = clean_stft_magnitude.astype(np.float32).tobytes() # (66,129,1,1) -> bytestring
+    noise_stft_phase = noise_stft_phase.astype(np.float32).tobytes() # (66,129) -> bytestring
 
     example = tf.train.Example(features=tf.train.Features(feature={
         'noise_stft_phase': _bytes_feature(noise_stft_phase),
@@ -131,8 +157,20 @@ def get_tf_feature(noise_stft_mag_features, clean_stft_magnitude, noise_stft_pha
 
 ######################################################### METRICS #########################################################
 
+def align_signals(clean_signal, estimated_signal):
+    """Trim two signals to a common length.
+
+    istft does not always return exactly as many samples as went in, so the denoised
+    output can be a few samples longer or shorter than the reference. Without this the
+    metrics either raise a broadcast error or compare misaligned tails.
+    """
+    n = min(len(clean_signal), len(estimated_signal))
+    return np.asarray(clean_signal)[:n], np.asarray(estimated_signal)[:n]
+
+
 def calculate_snr(clean_signal, noisy_signal):
     """Calculate Signal-to-Noise Ratio (SNR) in dB"""
+    clean_signal, noisy_signal = align_signals(clean_signal, noisy_signal)
     noise = noisy_signal - clean_signal
     signal_power = np.sum(clean_signal ** 2)
     noise_power = np.sum(noise ** 2)
@@ -143,9 +181,15 @@ def calculate_pesq(clean_signal, noisy_signal, sample_rate):
     """Calculate PESQ score"""
     try:
         from pesq import pesq
+        clean_signal, noisy_signal = align_signals(clean_signal, noisy_signal)
         # PESQ expects signals between -1 and 1
-        clean_norm = clean_signal / np.max(np.abs(clean_signal))
-        noisy_norm = noisy_signal / np.max(np.abs(noisy_signal))
+        clean_peak = np.max(np.abs(clean_signal))
+        noisy_peak = np.max(np.abs(noisy_signal))
+        if clean_peak == 0 or noisy_peak == 0:
+            print("PESQ needs two non-silent signals.")
+            return None
+        clean_norm = clean_signal / clean_peak
+        noisy_norm = noisy_signal / noisy_peak
         score = pesq(sample_rate, clean_norm, noisy_norm, 'nb')
         return score
     except ImportError:
@@ -156,6 +200,7 @@ def calculate_stoi(clean_signal, noisy_signal, sample_rate):
     """Calculate STOI score"""
     try:
         from pystoi import stoi
+        clean_signal, noisy_signal = align_signals(clean_signal, noisy_signal)
         score = stoi(clean_signal, noisy_signal, sample_rate, extended=False)
         return score
     except ImportError:
@@ -163,36 +208,74 @@ def calculate_stoi(clean_signal, noisy_signal, sample_rate):
         return None
 
 def calculate_sdr(clean_signal, noisy_signal): # eta ei case e same, since amra kono distiortion add kortesi na
-    """Calculate Signal-to-Distortion Ratio (SDR) in dB"""
+    """Calculate Signal-to-Distortion Ratio (SDR) in dB.
+
+    Scale sensitive: a denoised signal that is perfectly shaped but louder or quieter
+    than the reference scores badly. Prefer calculate_si_sdr for model output.
+    """
+    clean_signal, noisy_signal = align_signals(clean_signal, noisy_signal)
     numerator = np.sum(clean_signal ** 2)
     denominator = np.sum((clean_signal - noisy_signal) ** 2)
     sdr = 10 * np.log10(numerator / (denominator + 1e-10))
     return sdr
 
+def calculate_si_sdr(clean_signal, estimated_signal):
+    """Calculate Scale-Invariant Signal-to-Distortion Ratio (SI-SDR) in dB.
+
+    The denoised output comes back with an arbitrary gain after de-normalization, so
+    the projection onto the reference is taken first and only the residual is counted
+    as distortion. That makes the score independent of overall level.
+    """
+    clean_signal, estimated_signal = align_signals(clean_signal, estimated_signal)
+    # remove any DC offset before projecting
+    clean_signal = clean_signal - np.mean(clean_signal)
+    estimated_signal = estimated_signal - np.mean(estimated_signal)
+
+    reference_energy = np.sum(clean_signal ** 2)
+    if reference_energy == 0:
+        return float('nan')
+
+    scale = np.sum(estimated_signal * clean_signal) / reference_energy
+    projection = scale * clean_signal
+    residual = estimated_signal - projection
+
+    signal_energy = np.sum(projection ** 2)
+    residual_energy = np.sum(residual ** 2)
+    # The floor is relative, not a fixed 1e-10. Scaling the estimate multiplies both
+    # energies by the same factor, so a relative floor keeps the ratio invariant; a
+    # constant one would make a near-perfect estimate score differently at different
+    # volumes, which is the exact thing this metric exists to avoid.
+    floor = np.finfo(np.float64).eps * signal_energy
+    if signal_energy == 0:
+        return float('-inf')
+    return 10 * np.log10(signal_energy / (residual_energy + floor))
+
 def calculate_all_metrics(clean_signal, noisy_signal, sample_rate):
     """Calculate all audio quality metrics"""
     metrics = {}
-    
+
     # Calculate SNR
     metrics['SNR'] = calculate_snr(clean_signal, noisy_signal)
-    
+
     # Calculate PESQ
     metrics['PESQ'] = calculate_pesq(clean_signal, noisy_signal, sample_rate)
-    
+
     # Calculate STOI
     metrics['STOI'] = calculate_stoi(clean_signal, noisy_signal, sample_rate)
-    
-    # Calculate SDR
+
+    # Calculate SDR and its scale-invariant counterpart
     metrics['SDR'] = calculate_sdr(clean_signal, noisy_signal)
-    
+    metrics['SI-SDR'] = calculate_si_sdr(clean_signal, noisy_signal)
+
     # Print results
     print("\nAudio Quality Metrics:")
     print(f"SNR: {metrics['SNR']:.2f} dB")
-    # if metrics['PESQ'] is not None:
-    #     print(f"PESQ: {metrics['PESQ']:.2f}")
-    # if metrics['STOI'] is not None:
-        # print(f"STOI: {metrics['STOI']:.2f}")
+    if metrics['PESQ'] is not None:
+        print(f"PESQ: {metrics['PESQ']:.2f}")
+    if metrics['STOI'] is not None:
+        print(f"STOI: {metrics['STOI']:.2f}")
     print(f"SDR: {metrics['SDR']:.2f} dB")
+    print(f"SI-SDR: {metrics['SI-SDR']:.2f} dB")
     return metrics
 
 
@@ -284,6 +367,11 @@ def plot_detailed_stft_analysis(clean_audio, noisy_audio, denoised_audio, sample
     """
     Plot detailed STFT analysis including difference spectrograms
     """
+    # The difference spectrograms below subtract these arrays element by element, so the
+    # three signals must produce the same number of STFT frames.
+    n = min(len(clean_audio), len(noisy_audio), len(denoised_audio))
+    clean_audio, noisy_audio, denoised_audio = clean_audio[:n], noisy_audio[:n], denoised_audio[:n]
+
     # Create feature extractors
     clean_fe = FeatureExtractor(clean_audio, windowLength=window_length, overlap=overlap, sample_rate=sample_rate)
     noisy_fe = FeatureExtractor(noisy_audio, windowLength=window_length, overlap=overlap, sample_rate=sample_rate)
